@@ -319,6 +319,32 @@ class TestInjectedData:
         assert parser.get_drop_data().items
 
 
+class TestTauBountySupport:
+    """The Tau update ships a new bounty table; bounty sources are discovered dynamically.
+
+    The WarframeStat.us API does not publish Tau/Fornax bounty rewards yet, but
+    when it does (as any new `*Rewards` key shaped like the existing bounty
+    tables) `_find_bounty_keys` must pick it up without code changes.
+    """
+
+    def test_tau_bounty_table_is_discovered_automatically(self):
+        data = {
+            "tauRewards": [
+                {
+                    "bountyLevel": "Level 5 - 10 Fornax Bounty",
+                    "rewards": {"A": [{"itemName": "Universal Amniotika", "chance": 25.0}]},
+                }
+            ]
+        }
+        parser = DropDataParser(data=data)
+
+        results = parser.search_items("Universal Amniotika", exact=True)
+        assert len(results) == 1
+        assert results[0].location == "Tau: Level 5 - 10 Fornax Bounty"
+        assert results[0].rotation == "A"
+        assert results[0].chance == 25.0
+
+
 class TestWebRoutes:
     def test_index_loads(self, client):
         response = client.get("/")
@@ -380,7 +406,50 @@ class TestWebRoutes:
         assert len(client.get("/api/suggest-items?q=").get_json()) <= 10
 
 
+class TestMissionCycleTimes:
+    """Mission types added by the Tau update (Update 45) must not fall back to DEFAULT_ATPC.
+
+    Unknown mission types fall back to DEFAULT_ATPC (and log a warning) when
+    computing relevance weights, so a 2-minute assumption is used instead of the
+    real cycle time and the new missions are ranked (and sorted) wrongly. These
+    three game modes ship with the Fornax/Perita drop tables.
+    """
+
+    TAU_MISSION_TYPES = {"Convoy": 300, "Mayhem": 300, "Racket": 240}
+
+    def test_tau_mission_types_are_configured(self):
+        for name in self.TAU_MISSION_TYPES:
+            assert name in Mission.MISSION_ATPC
+
+    def test_tau_mission_types_use_configured_cycle_time(self):
+        for name, expected in self.TAU_MISSION_TYPES.items():
+            assert Mission(name).get_average_time_per_cycle() == expected
+
+    def test_unknown_mission_type_still_falls_back(self):
+        assert Mission("Nonexistent Mission Type").get_average_time_per_cycle() == Mission.DEFAULT_ATPC
+
+
 class TestMissionWeight:
+    def test_tau_mission_weight_uses_configured_cycle_time(self, app_context):
+        """Racket rotation weights must use its 240s cycle time, not the 120s default."""
+        results = [DropResult("Item", 10.0, "Fornax - Racket", Mission("Racket"), "A")]
+        html = format_multi_table_html(results, 0)
+        import re
+
+        weight = float(re.search(r'<tr data-weight="([\d.]+)"', html).group(1))
+        # max(a/(matpc+mart), ...) = 10 / (240 + 20)
+        assert abs(weight - 10.0 / 260) < 0.001, f"Expected ~{10/260:.6f} for Racket, got {weight}"
+
+    def test_convoy_mission_weight_uses_configured_cycle_time(self, app_context):
+        """Convoy rotation weights must use its 300s cycle time, not the 120s default."""
+        results = [DropResult("Item", 12.0, "Perita - Basalt", Mission("Convoy"), "A")]
+        html = format_multi_table_html(results, 0)
+        import re
+
+        weight = float(re.search(r'<tr data-weight="([\d.]+)"', html).group(1))
+        # max(a/(matpc+mart), ...) = 12 / (300 + 20)
+        assert abs(weight - 12.0 / 320) < 0.001, f"Expected ~{12/320:.6f} for Convoy, got {weight}"
+
     def test_single_table_returns_sum_of_chances(self, app_context):
         """Single-table missions (rotation='-') should use total drop chance as weight."""
         results = [DropResult("Item1", 5.0, "Earth - TestMission", Mission("Capture"), "-")]
