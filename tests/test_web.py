@@ -1,5 +1,6 @@
 import pytest
 
+from warframe.iterators import iter_mission_drops
 from warframe.models import DropResult, Mission
 from warframe.parser import DropDataParser
 from warframe.web import (
@@ -343,6 +344,114 @@ class TestTauBountySupport:
         assert results[0].location == "Tau: Level 5 - 10 Fornax Bounty"
         assert results[0].rotation == "A"
         assert results[0].chance == 25.0
+
+
+class TestRotationPoolSanitization:
+    """A rotation is a single draw, so its reward pool sums to ~100%.
+
+    Upstream sometimes appends a second mission's table to the same
+    mission/rotation (e.g. a Fornax hub node shared with another mission).
+    Only the first complete pool may be used, otherwise items show up on
+    rotations they cannot drop from.
+    """
+
+    @staticmethod
+    def _parser(rewards):
+        data = {"missionRewards": {"Fornax": {"Test Node": {"gameMode": "Assassination", "rewards": rewards}}}}
+        return DropDataParser(data=data)
+
+    def test_appended_table_is_ignored(self):
+        parser = self._parser(
+            {
+                "A": [
+                    {"itemName": "Meso S16 Relic", "chance": 7.87},
+                    {"itemName": "1000X Chips", "chance": 92.13},
+                    {"itemName": "Spy Only Relic", "chance": 33.33},
+                    {"itemName": "Spy Only Endo", "chance": 33.33},
+                    {"itemName": "Spy Only Chips", "chance": 33.34},
+                ]
+            }
+        )
+        results = parser.search_items("Meso S16 Relic", exact=True)
+        assert len(results) == 1
+        assert results[0].rotation == "A"
+        assert results[0].chance == 7.87
+        # The whole first pool is kept...
+        assert len(parser.search_items("1000X Chips", exact=True)) == 1
+        # ...and the appended table must not leak into the same rotation.
+        assert parser.search_items("Spy Only", exact=False) == []
+
+    def test_single_pool_with_small_final_item_is_kept(self):
+        # A pool may end with a tiny chance (99.76% + 0.25%); it must not be cut off.
+        parser = self._parser(
+            {
+                "B": [
+                    {"itemName": "Common", "chance": 99.76},
+                    {"itemName": "Legendary", "chance": 0.25},
+                ]
+            }
+        )
+        assert len(parser.search_items("Legendary", exact=True)) == 1
+        assert len(parser.search_items("Common", exact=True)) == 1
+
+    def test_rounding_drift_beyond_100_is_kept(self):
+        # Per-item rounding can push a real pool slightly past 100%.
+        parser = self._parser(
+            {
+                "B": [
+                    {"itemName": "Common", "chance": 99.9},
+                    {"itemName": "Rare", "chance": 0.5},
+                ]
+            }
+        )
+        assert len(parser.search_items("Rare", exact=True)) == 1
+
+    def test_duplicated_pool_yields_each_item_once(self):
+        # Assert on the iterator itself: search-time dedupe would hide a
+        # missing truncation.
+        data = {
+            "missionRewards": {
+                "Fornax": {
+                    "Test Node": {
+                        "gameMode": "Assassination",
+                        "rewards": {
+                            "C": [
+                                {"itemName": "A Item", "chance": 50.0},
+                                {"itemName": "B Item", "chance": 50.0},
+                                {"itemName": "A Item", "chance": 50.0},
+                                {"itemName": "B Item", "chance": 50.0},
+                            ]
+                        },
+                    }
+                }
+            }
+        }
+        assert len(list(iter_mission_drops(data))) == 2
+
+    def test_null_chance_inside_rotation_is_skipped(self):
+        parser = self._parser(
+            {
+                "A": [
+                    {"itemName": "Null Chance", "chance": None},
+                    {"itemName": "Real Drop", "chance": 100.0},
+                ]
+            }
+        )
+        assert parser.search_items("Null Chance", exact=True) == []
+        assert len(parser.search_items("Real Drop", exact=True)) == 1
+
+    def test_flat_list_is_not_truncated(self):
+        # Flat reward lists are a single table and may legitimately sum over 100%
+        # (e.g. Duviri "Endless: Repeated Rewards"), so they must be left intact.
+        parser = self._parser(
+            [
+                {"itemName": "One", "chance": 100.0},
+                {"itemName": "Two", "chance": 100.0},
+                {"itemName": "Three", "chance": 100.0},
+            ]
+        )
+        for name in ("One", "Two", "Three"):
+            assert len(parser.search_items(name, exact=True)) == 1
 
 
 class TestWebRoutes:

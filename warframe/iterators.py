@@ -35,6 +35,39 @@ def _chance(entry: dict[str, Any]) -> float | None:
     return chance if isinstance(chance, (int, float)) else None
 
 
+# A mission rotation awards exactly one item, so its chances sum to ~100%.
+# Chances are published rounded to 2 decimals, hence the small tolerance.
+ROTATION_TOTAL_TOLERANCE = 0.5
+
+
+def _rotation_pool(items: list[dict[str, Any]]) -> Iterator[dict[str, Any]]:
+    """Yield the first complete reward pool of a rotation.
+
+    A rotation is a single draw, so its reward chances must sum to ~100%.
+    Upstream data sometimes appends another mission's table to the same
+    mission/rotation (e.g. a Fornax hub-bounty node that shares its name with
+    a regular mission). Left as-is, items from both tables are merged into the
+    same rotation rows and wrongly appear on rotations they cannot drop from
+    (or with percentages from the other mission).
+
+    The first complete pool (the one for the mission's declared gameMode) is
+    kept; any table appended after the total reaches 100% is ignored.
+
+    Example (chances sum to ~100% twice):
+        11.81, 11.81, 11.81, 7.87, ... (99.97%)  <- kept
+        33.33, 33.33, 33.33          (99.99%)  <- appended table, ignored
+    """
+    total = 0.0
+    for item in items:
+        chance = _chance(item)
+        if chance is None:
+            continue
+        if total + chance > 100.0 + ROTATION_TOTAL_TOLERANCE:
+            break
+        total += chance
+        yield item
+
+
 # ============== Mission Drop Tables ==============
 
 
@@ -44,6 +77,9 @@ def iter_mission_drops(data: dict[str, Any]) -> Iterator[DropResult]:
     Mission drops come from regular gameplay missions on different planets.
     Each planet has multiple missions, each with a game mode and rewards.
     Rewards can be structured as a dict {tier: [items]} or a flat list [items].
+
+    A dict tier is one rotation and therefore a single draw: only its first
+    complete (~100%) reward pool is used, see `_rotation_pool`.
 
     Source data structure:
         data["missionRewards"] = {
@@ -66,7 +102,9 @@ def iter_mission_drops(data: dict[str, Any]) -> Iterator[DropResult]:
             # Rewards can be a dict {tier: [items]} or list [items]
             if isinstance(rewards, dict):
                 for tier, items in rewards.items():
-                    for item in items:
+                    # Rotations are single draws: keep only the first complete
+                    # pool in case upstream appended another mission's table.
+                    for item in _rotation_pool(items):
                         chance = _chance(item)
                         if chance is not None:
                             yield DropResult(item.get("itemName", ""), chance, location, mission, tier)
